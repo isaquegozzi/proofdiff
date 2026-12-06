@@ -1,0 +1,276 @@
+name: "ProofDiff"
+description: "Run deterministic diff-scoped mutation testing & AI test-smell scanning and post a PR Proof Card comment."
+
+inputs:
+  base-ref:
+    description: "Base git ref to diff against (defaults to PR base SHA or origin/main)."
+    required: false
+    default: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+  max-mutants:
+    description: "Maximum number of high-signal mutants to select and execute (1..=200)."
+    required: false
+    default: "24"
+  fail-under:
+    description: "Optional minimum Diff Mutation Score percentage (0-100) required to pass."
+    required: false
+    default: ""
+  spec-ref:
+    description: "Optional Issue/PR or specification reference included in the report and PR Proof Card."
+    required: false
+    default: ""
+  post-comment:
+    description: "Whether to upsert the PR Proof Card comment on pull requests ('true' or 'false')."
+    required: false
+    default: "true"
+  proofdiff-bin:
+    description: "Path or command name for the proofdiff binary."
+    required: false
+    default: "proofdiff"
+  github-token:
+    description: "GitHub token used to upsert the PR Proof Card comment."
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  mutation-score:
+    description: "Diff Mutation Score percentage (e.g. 87.5) or 'N/A' when no scored mutants exist."
+    value: ${{ steps.run-proofdiff.outputs.mutation-score }}
+  survived-count:
+    description: "Number of surviving mutants in the diff."
+    value: ${{ steps.run-proofdiff.outputs.survived-count }}
+  smell-count:
+    description: "Number of deterministic AI test smells detected in the diff."
+    value: ${{ steps.run-proofdiff.outputs.smell-count }}
+  proof-card-path:
+    description: "Path to the rendered Markdown PR Proof Card file."
+    value: ${{ steps.run-proofdiff.outputs.proof-card-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve or build proofdiff binary
+      id: resolve-bin
+      shell: bash
+      env:
+        PROOFDIFF_BIN: ${{ inputs.proofdiff-bin }}
+      run: |
+        set -euo pipefail
+
+        if [ -x "$PROOFDIFF_BIN" ]; then
+          RESOLVED_BIN="$PROOFDIFF_BIN"
+        elif RESOLVED_BIN="$(command -v "$PROOFDIFF_BIN" 2>/dev/null)"; then
+          :
+        elif [ -f "${GITHUB_WORKSPACE}/crates/proofdiff-cli/Cargo.toml" ]; then
+          echo "Building proofdiff from workspace at ${GITHUB_WORKSPACE}..."
+          cargo build --release --manifest-path "${GITHUB_WORKSPACE}/Cargo.toml" --package proofdiff-cli --bin proofdiff
+          RESOLVED_BIN="${GITHUB_WORKSPACE}/target/release/proofdiff"
+        else
+          ACTION_REPO_ROOT="$(cd "${GITHUB_ACTION_PATH}/../../.." 2>/dev/null && pwd || true)"
+          if [ -n "$ACTION_REPO_ROOT" ] && [ -f "${ACTION_REPO_ROOT}/crates/proofdiff-cli/Cargo.toml" ]; then
+            echo "Building proofdiff from action repository at ${ACTION_REPO_ROOT}..."
+            cargo build --release --manifest-path "${ACTION_REPO_ROOT}/Cargo.toml" --package proofdiff-cli --bin proofdiff
+            RESOLVED_BIN="${ACTION_REPO_ROOT}/target/release/proofdiff"
+          else
+            echo "::error::Could not locate executable '${PROOFDIFF_BIN}' on PATH and no ProofDiff Cargo workspace was found to build from."
+            exit 1
+          fi
+        fi
+
+        {
+          echo "bin<<PROOFDIFF_EOF"
+          echo "${RESOLVED_BIN}"
+          echo "PROOFDIFF_EOF"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Run ProofDiff mutation testing and smell scan
+      id: run-proofdiff
+      shell: bash
+      env:
+        PROOFDIFF_BIN: ${{ steps.resolve-bin.outputs.bin }}
+        BASE_REF: ${{ inputs.base-ref }}
+        MAX_MUTANTS: ${{ inputs.max-mutants }}
+        SPEC_REF: ${{ inputs.spec-ref }}
+      run: |
+        set -euo pipefail
+
+        JSON_OUT="${RUNNER_TEMP}/proofdiff-report.json"
+        CARD_OUT="${RUNNER_TEMP}/proofdiff-card.md"
+
+        args=(
+          run
+          "--base=${BASE_REF}"
+          "--max-mutants=${MAX_MUTANTS}"
+          "--json-out=${JSON_OUT}"
+          "--proof-card-out=${CARD_OUT}"
+        )
+        if [ -n "$SPEC_REF" ]; then
+          args+=("--spec-ref=${SPEC_REF}")
+        fi
+
+        "$PROOFDIFF_BIN" "${args[@]}"
+
+        if [ ! -f "$JSON_OUT" ]; then
+          echo "::error::ProofDiff did not produce JSON report at ${JSON_OUT}."
+          exit 1
+        fi
+        if [ ! -f "$CARD_OUT" ]; then
+          echo "::error::ProofDiff did not produce PR Proof Card at ${CARD_OUT}."
+          exit 1
+        fi
+
+        export JSON_OUT CARD_OUT
+        if command -v node >/dev/null 2>&1; then
+          node -e '
+            const fs = require("fs");
+            const report = JSON.parse(fs.readFileSync(process.env.JSON_OUT, "utf8"));
+            const score = typeof report.diff_mutation_score_pct === "number" && Number.isFinite(report.diff_mutation_score_pct)
+              ? report.diff_mutation_score_pct.toFixed(1)
+              : "N/A";
+            const survived = Number.isInteger(report.survived) ? String(report.survived) : "0";
+            const smells = Array.isArray(report.smells) ? String(report.smells.length) : "0";
+            const writeOut = (k, v) => `${k}<<PROOFDIFF_EOF\n${v}\nPROOFDIFF_EOF\n`;
+            fs.appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              writeOut("mutation-score", score) +
+                writeOut("survived-count", survived) +
+                writeOut("smell-count", smells) +
+                writeOut("proof-card-path", process.env.CARD_OUT)
+            );
+          '
+        elif command -v jq >/dev/null 2>&1; then
+          SCORE="$(jq -r 'if .diff_mutation_score_pct == null then "N/A" else (.diff_mutation_score_pct * 10 | round / 10 | tostring) end' "$JSON_OUT")"
+          SURVIVED="$(jq -r '.survived // 0' "$JSON_OUT")"
+          SMELLS="$(jq -r '(.smells // []) | length' "$JSON_OUT")"
+          {
+            printf "mutation-score<<PROOFDIFF_EOF\n%s\nPROOFDIFF_EOF\n" "${SCORE}"
+            printf "survived-count<<PROOFDIFF_EOF\n%s\nPROOFDIFF_EOF\n" "${SURVIVED}"
+            printf "smell-count<<PROOFDIFF_EOF\n%s\nPROOFDIFF_EOF\n" "${SMELLS}"
+            printf "proof-card-path<<PROOFDIFF_EOF\n%s\nPROOFDIFF_EOF\n" "${CARD_OUT}"
+          } >> "$GITHUB_OUTPUT"
+        else
+          echo "::error::Neither node nor jq is available to parse ${JSON_OUT}."
+          exit 1
+        fi
+
+    - name: Upsert PR Proof Card comment
+      id: post-comment
+      if: inputs.post-comment == 'true' && github.event.pull_request.number != null
+      uses: actions/github-script@v7
+      env:
+        PROOF_CARD_PATH: ${{ steps.run-proofdiff.outputs.proof-card-path }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require('fs');
+          const marker = '<!-- proofdiff-pr-proof-card -->';
+          const cardPath = process.env.PROOF_CARD_PATH;
+
+          if (!cardPath || !fs.existsSync(cardPath)) {
+            core.setFailed(`ProofDiff PR Proof Card file not found at: ${cardPath}`);
+            return;
+          }
+
+          let body = fs.readFileSync(cardPath, 'utf8');
+          if (!body.includes(marker)) {
+            body = `${marker}\n${body}`;
+          }
+          const MAX_COMMENT_CHARS = 65000;
+          if (body.length > MAX_COMMENT_CHARS) {
+            const suffix = '\n\n> [!WARNING]\n> PR Proof Card truncated to stay within GitHub comment size limits.\n';
+            body = body.slice(0, MAX_COMMENT_CHARS - suffix.length) + suffix;
+          }
+
+          const { owner, repo } = context.repo;
+          const issue_number = context.payload.pull_request.number;
+
+          const comments = await github.paginate(
+            github.rest.issues.listComments,
+            {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            }
+          );
+
+          // Only match bot-authored comments so external PR commenters cannot hijack updateComment into HTTP 403.
+          const existing = comments.find(
+            (comment) =>
+              comment.user?.type === 'Bot' &&
+              typeof comment.body === 'string' &&
+              comment.body.includes(marker)
+          );
+
+          if (existing) {
+            await github.rest.issues.updateComment({
+              owner,
+              repo,
+              comment_id: existing.id,
+              body,
+            });
+            core.info(`Updated ProofDiff PR Proof Card comment #${existing.id}.`);
+          } else {
+            const created = await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body,
+            });
+            core.info(`Created ProofDiff PR Proof Card comment #${created.data.id}.`);
+          }
+
+    - name: Enforce mutation score threshold
+      id: enforce-threshold
+      if: inputs.fail-under != ''
+      shell: bash
+      env:
+        FAIL_UNDER: ${{ inputs.fail-under }}
+        MUTATION_SCORE: ${{ steps.run-proofdiff.outputs.mutation-score }}
+        SURVIVED_COUNT: ${{ steps.run-proofdiff.outputs.survived-count }}
+      run: |
+        set -euo pipefail
+
+        if [ "$MUTATION_SCORE" = "N/A" ]; then
+          echo "::notice::ProofDiff Diff Mutation Score is N/A (0 scored mutants in diff); skipping fail-under (${FAIL_UNDER}%) gate."
+          exit 0
+        fi
+
+        if command -v node >/dev/null 2>&1; then
+          node -e '
+            const rawThreshold = (process.env.FAIL_UNDER || "").trim();
+            if (!rawThreshold) {
+              console.error(`::error::Invalid fail-under threshold "${process.env.FAIL_UNDER}": expected a number between 0 and 100.`);
+              process.exit(1);
+            }
+            const threshold = Number(rawThreshold);
+            const score = Number(process.env.MUTATION_SCORE);
+            const survived = process.env.SURVIVED_COUNT || "0";
+            if (!Number.isFinite(threshold) || threshold < 0 || threshold > 100) {
+              console.error(`::error::Invalid fail-under threshold "${process.env.FAIL_UNDER}": expected a number between 0 and 100.`);
+              process.exit(1);
+            }
+            if (!Number.isFinite(score)) {
+              console.error(`::error::Unexpected non-numeric mutation score "${process.env.MUTATION_SCORE}".`);
+              process.exit(1);
+            }
+            if (score < threshold) {
+              console.error(`::error::ProofDiff Diff Mutation Score (${score.toFixed(1)}%) is below the required threshold (${threshold.toFixed(1)}%) with ${survived} surviving mutant(s).`);
+              process.exit(1);
+            }
+            console.log(`ProofDiff Diff Mutation Score (${score.toFixed(1)}%) meets the required threshold (${threshold.toFixed(1)}%).`);
+          '
+        else
+          awk -v score="$MUTATION_SCORE" -v threshold="$FAIL_UNDER" -v survived="$SURVIVED_COUNT" '
+            BEGIN {
+              if (threshold + 0 != threshold || threshold < 0 || threshold > 100) {
+                printf "::error::Invalid fail-under threshold \"%s\": expected a number between 0 and 100.\n", threshold > "/dev/stderr";
+                exit 1;
+              }
+              if (score + 0 < threshold + 0) {
+                printf "::error::ProofDiff Diff Mutation Score (%.1f%%) is below the required threshold (%.1f%%) with %s surviving mutant(s).\n", score, threshold, survived > "/dev/stderr";
+                exit 1;
+              }
+              printf "ProofDiff Diff Mutation Score (%.1f%%) meets the required threshold (%.1f%%).\n", score, threshold;
+            }
+          '
+        fi

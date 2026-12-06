@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/proofdiff-core",
+  "crates/proofdiff-git",
+  "crates/proofdiff-ts",
+  "crates/proofdiff-py",
+  "crates/proofdiff-mcp",
+  "crates/proofdiff-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/isaquegozzi/proofdiff"
+
+[workspace.dependencies]
+proofdiff-core = { path = "crates/proofdiff-core" }
+proofdiff-git = { path = "crates/proofdiff-git" }
+proofdiff-ts = { path = "crates/proofdiff-ts" }
+proofdiff-py = { path = "crates/proofdiff-py" }
+proofdiff-mcp = { path = "crates/proofdiff-mcp" }
+
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+ctrlc = { version = "3.5", features = ["termination"] }
+ignore = "0.4"
+owo-colors = "4.4"
+rustix = { version = "1.1", features = ["process"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.27"
+thiserror = "2.0"
+tree-sitter = "0.25"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-python = "0.25.0"
+tree-sitter-typescript = "0.23.2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+perf = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }

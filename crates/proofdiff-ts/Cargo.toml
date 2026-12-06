@@ -1,0 +1,21 @@
+[package]
+name = "proofdiff-ts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "TypeScript and JavaScript Tree-sitter adapter and high-signal mutators for ProofDiff"
+
+[lints]
+workspace = true
+
+[dependencies]
+proofdiff-core.workspace = true
+serde_json.workspace = true
+tree-sitter.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-typescript.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

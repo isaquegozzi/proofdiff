@@ -1,0 +1,35 @@
+[package]
+name = "proofdiff-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ProofDiff CLI for diff-scoped mutation testing and AI test-smell scanning"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "proofdiff"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+owo-colors.workspace = true
+proofdiff-core.workspace = true
+proofdiff-git.workspace = true
+proofdiff-mcp.workspace = true
+proofdiff-py.workspace = true
+proofdiff-ts.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+tempfile.workspace = true
+tree-sitter.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-typescript.workspace = true
